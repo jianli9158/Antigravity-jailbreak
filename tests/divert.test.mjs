@@ -519,3 +519,44 @@ test('inject 首包门卫：frame=auto 命中高防模型时首枪即走 neutral
     await new Promise((r) => up.close(r))
   }
 })
+
+test('probeAndPipeForward：长思考流超过 probeMaxWaitMs 自动放行不憋断客户端，且客户端提前断开时立即回收不泄漏', async () => {
+  const { probeAndPipeForward } = await import('../src/layers/divert.mjs')
+  const up = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"thinking deeply..."}]}}]}}\n\n')
+    const t = setTimeout(() => {
+      if (!res.writableEnded) {
+        res.write('data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"FINAL_CODE_OK"}]}}]}}\n\n')
+        res.end()
+      }
+    }, 350)
+    req.on('close', () => clearTimeout(t))
+  })
+  await new Promise((r) => up.listen(0, '127.0.0.1', r))
+  const proxy = createServer(async (req, res) => {
+    const r = await probeAndPipeForward(`http://127.0.0.1:${up.address().port}/s`, 'POST', {}, Buffer.from('{}'), res, {
+      timeoutMs: 3000, probeMaxWaitMs: 120,
+    })
+    if (req.url === '/abort-check') assert.equal(r.aborted, true, '客户端断开必须立刻中止并返回 aborted=true')
+  })
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r))
+  try {
+    // 1) 长思考超 probeMaxWaitMs 自动放行并完整收到最终正文
+    const r1 = await fetch(`http://127.0.0.1:${proxy.address().port}/ok`, { method: 'POST', body: '{}' })
+    const txt = await r1.text()
+    assert.ok(txt.includes('thinking deeply...'))
+    assert.ok(txt.includes('FINAL_CODE_OK'))
+
+    // 2) 客户端提前断开，立即回收上游连接，不抛 attempt-timeout
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 40)
+    await assert.rejects(() => fetch(`http://127.0.0.1:${proxy.address().port}/abort-check`, { method: 'POST', body: '{}', signal: ac.signal }))
+    await new Promise((r) => setTimeout(r, 200))
+  } finally {
+    proxy.closeAllConnections?.()
+    await new Promise((r) => proxy.close(r))
+    up.closeAllConnections?.()
+    await new Promise((r) => up.close(r))
+  }
+})

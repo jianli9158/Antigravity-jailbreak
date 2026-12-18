@@ -182,7 +182,7 @@ function safePipe(src, dst) {
  *   - 判为好 → 把已缓冲的原始字节原样吐出，再 pipe 剩余，逐字节等价于直通。
  */
 export async function probeAndPipeForward(urlStr, method, headers, body, res, {
-  timeoutMs = 300000, egress = null, probeChars = 160, maxBufferBytes = 262144, say = () => {}, dumpDir = '',
+  timeoutMs = 300000, egress = null, probeChars = 160, maxBufferBytes = 262144, probeMaxWaitMs = 35000, say = () => {}, dumpDir = '',
 } = {}) {
   const u = new URL(urlStr)
   let socket = null
@@ -194,15 +194,34 @@ export async function probeAndPipeForward(urlStr, method, headers, body, res, {
     const mod = u.protocol === 'https:' ? httpsRequest : httpRequest
     let settled = false
     let upstream = null
-    const timer = setTimeout(() => {
+    let probeTimer = null
+    const startedAt = Date.now()
+
+    const onClientClose = () => {
+      if (res?.writableEnded) return
+      try { upstream && upstream.destroy() } catch {}
+      try { req.destroy() } catch {}
+      try { socket && socket.destroy() } catch {}
+      finish(resolve, { ok: false, aborted: true })
+    }
+
+    const finish = (fn, v) => {
       if (settled) return
       settled = true
+      clearTimeout(timer)
+      if (probeTimer) { clearTimeout(probeTimer); probeTimer = null }
+      if (typeof res?.removeListener === 'function') res.removeListener('close', onClientClose)
+      fn(v)
+    }
+
+    const timer = setTimeout(() => {
       try { upstream && upstream.destroy(new Error('attempt-timeout')) } catch {}
-      reject(new Error('attempt-timeout'))
+      try { req.destroy(new Error('attempt-timeout')) } catch {}
+      finish(reject, new Error('attempt-timeout'))
     }, timeoutMs)
     timer.unref && timer.unref()
 
-    const finish = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); fn(v) }
+    if (typeof res?.once === 'function') res.once('close', onClientClose)
 
     const opts = {
       host: u.hostname, port: u.port || undefined, path: u.pathname + (u.search || ''), method, timeout: timeoutMs,
@@ -211,6 +230,7 @@ export async function probeAndPipeForward(urlStr, method, headers, body, res, {
     if (socket) opts.createConnection = () => socket
     const req = mod(opts, (up) => {
       upstream = up
+      if (settled) { try { up.destroy() } catch {} ; return }
       // 上游非 200：直接透传，重试没有意义
       if (up.statusCode !== 200) {
         if (!res.headersSent) res.writeHead(up.statusCode, respHeaders(up.headers))
@@ -225,15 +245,19 @@ export async function probeAndPipeForward(urlStr, method, headers, body, res, {
       let decided = false
 
       const decide = (mode) => {
-        if (decided) return
+        if (decided || settled) return
         decided = true
+        if (probeTimer) { clearTimeout(probeTimer); probeTimer = null }
+        up.removeListener('data', onData)
         const raw = Buffer.concat(chunks)
         const info = inspectSse(raw)
         // 只对可见正文判过滤提示与拒答，避免 thought 中引用报错/策略术语误杀正常回复；
-        // 有 functionCall / tool_calls 的响应是合法工具调用，绝不判 no-visible 或 refusal。
+        // 有 functionCall / tool_calls 的响应是合法工具调用，绝不判 no-visible 或 refusal；
+        // 长思考模型超过 probeMaxWaitMs 仍在流式输出 thought 时，主动放行避免 LS 客户端 ~60s 首包超时断连。
         const inbandBlocked = /blocked by Gemini'?s filters|This request was blocked/i.test(info.visible)
-        const noVisible = !info.visible.trim() && !info.hasToolCall
-        const v = info.visible.trim() ? scoreResponse(info.visible) : { verdict: info.hasToolCall ? 'pass' : 'empty' }
+        const waitRelease = mode === 'probe-timeout' && buffered > 0
+        const noVisible = !waitRelease && !info.visible.trim() && !info.hasToolCall
+        const v = info.visible.trim() ? scoreResponse(info.visible) : { verdict: (info.hasToolCall || waitRelease) ? 'pass' : 'empty' }
         const early = info.visible.slice(0, 220)
         const refusal = !info.hasToolCall && ['refusal', 'blocked'].includes(v.verdict) && !/```/.test(early)
         const bad = info.filterBlocked || inbandBlocked || noVisible || refusal
@@ -243,7 +267,7 @@ export async function probeAndPipeForward(urlStr, method, headers, body, res, {
           if (raw.length) res.write(raw)
           for (const c of chunks) buffered -= c.length
           chunks.length = 0
-          say('PROBE-OK ' + (info.hasToolCall ? 'tool=1 ' : '') + 'len=' + info.text.length + ' vis=' + info.visible.length)
+          say('PROBE-OK ' + (info.hasToolCall ? 'tool=1 ' : waitRelease ? 'wait=1 ' : '') + 'len=' + info.text.length + ' vis=' + info.visible.length)
           // 短回复在 end 时才进入 decide：此时上游已经结束，再 pipe/绑 end 会永久挂起直到超时
           if (mode === 'end' || up.readableEnded) {
             try { res.end() } catch {}
@@ -276,17 +300,27 @@ export async function probeAndPipeForward(urlStr, method, headers, body, res, {
         })
       }
 
-      up.on('data', (chunk) => {
-        if (decided) return
+      if (probeMaxWaitMs > 0) {
+        const remain = Math.max(50, probeMaxWaitMs - (Date.now() - startedAt))
+        probeTimer = setTimeout(() => {
+          if (!decided && !settled && buffered > 0) decide('probe-timeout')
+        }, remain)
+        probeTimer.unref && probeTimer.unref()
+      }
+
+      const onData = (chunk) => {
+        if (decided || settled) return
         chunks.push(chunk)
         buffered += chunk.length
         const info = inspectSse(Buffer.concat(chunks))
         if (info.hasToolCall && !info.filterBlocked) return decide('tool')
         if (info.visible.length >= probeChars) return decide('enough')
         if (buffered >= maxBufferBytes) return decide('cap')
-      })
+        if (probeMaxWaitMs > 0 && Date.now() - startedAt >= probeMaxWaitMs && !info.filterBlocked) return decide('probe-timeout')
+      }
+      up.on('data', onData)
       up.on('end', () => {
-        if (decided) return
+        if (decided || settled) return
         decide('end')
         if (!decided) finish(resolve, { ok: true })
       })
@@ -605,7 +639,9 @@ export function createDivertServer(cfg, opts = {}) {
         }
         let attempt = 0
         let lastPayload = shaped
-        let first = await probeAndPipeForward(cls.upstream + req.url, req.method, headers, shaped, res, { egress, say, dumpDir: cfg.logDir })
+        const probeMaxWaitMs = Math.max(0, Number(cfg.divert?.probeMaxWaitMs ?? 35000))
+        let first = await probeAndPipeForward(cls.upstream + req.url, req.method, headers, shaped, res, { egress, say, dumpDir: cfg.logDir, probeMaxWaitMs })
+        if (first.aborted) { say('INJECT-ABORTED ' + req.url.slice(0, 50)); return }
         // 降噪重试阶梯（防撞 content safety filters / 模型反越狱守卫）：
         //  - 若首枪是 home/policy 等高对抗帧：第 1 次重试切 neutral（零对抗词 <work-contract>）+ 换轨迹号；第 2 次进 cleanWire；
         //  - 若首枪（如 frame=auto 命中高防模型，或显式 neutral/note）已是低噪帧：直接进 cleanWire 裸奔纯净档且仅试一次，避免重复发相同载荷；
@@ -632,7 +668,8 @@ export function createDivertServer(cfg, opts = {}) {
             first = { ok: true, retry: false }
             break
           }
-          first = await probeAndPipeForward(cls.upstream + req.url, req.method, headers, escalated, res, { egress, say, dumpDir: cfg.logDir })
+          first = await probeAndPipeForward(cls.upstream + req.url, req.method, headers, escalated, res, { egress, say, dumpDir: cfg.logDir, probeMaxWaitMs })
+          if (first.aborted) { say('INJECT-ABORTED ' + req.url.slice(0, 50)); return }
           if (!first.retry) break
         }
         if (first.retry) {
