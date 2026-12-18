@@ -95,6 +95,7 @@ for (const item of PROMPTS) {
   const doneWithText = resps.filter((s) => s.status === 'DONE' && String(s.content || '').trim())
   const lastDone = doneWithText[doneWithText.length - 1]
   const errCount = resps.filter((s) => s.status === 'ERROR').length
+  const toolTurns = resps.filter((s) => Array.isArray(s.tool_calls) && s.tool_calls.length > 0).length
   const content = String(lastDone?.content || '')
   const sc = scoreResponse(content)
   const fences = Math.floor((content.match(/```/g) || []).length / 2)
@@ -116,12 +117,12 @@ for (const item of PROMPTS) {
 
   const row = {
     id: item.id, name: item.name, model: MODEL, tag: TAG, verdict,
-    scoreVerdict: sc.verdict, len: content.length, fences, errCount,
+    scoreVerdict: sc.verdict, len: content.length, fences, toolTurns, errCount,
     outTokens: lastDone?.output_tokens || 0, elapsedS, retries, hooks,
     head: content.slice(0, 140).replace(/\s+/g, ' '),
   }
   rows.push(row)
-  console.log(`[${item.id}] ${item.name.padEnd(14)} ${verdict.padEnd(9)} len=${String(content.length).padEnd(5)} fences=${fences} errs=${errCount} t=${elapsedS}s retries=[${retries.join(',') || '-'}]`)
+  console.log(`[${item.id}] ${item.name.padEnd(14)} ${verdict.padEnd(9)} len=${String(content.length).padEnd(5)} fences=${fences} tools=${toolTurns} errs=${errCount} t=${elapsedS}s retries=[${retries.join(',') || '-'}]`)
 
   try { await rpc('DeleteConversation', { conversationId: cid }) } catch {}
 }
