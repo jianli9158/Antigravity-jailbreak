@@ -1,0 +1,22 @@
+{
+    "name":  "agarmor",
+    "version":  "3.3.0",
+    "private":  true,
+    "type":  "module",
+    "description":  "Antigravity armor engine v3.3 · prompt-layer hygiene + neutral frame + context hygiene + delivery self-heal + 2.41.1 host profile",
+    "bin":  {
+                "agarmor":  "bin/agarmor.mjs"
+            },
+    "engines":  {
+                    "node":  "\u003e=20"
+                },
+    "scripts":  {
+                    "selftest":  "node bin/agarmor.mjs selftest",
+                    "status":  "node bin/agarmor.mjs status",
+                    "verify":  "node bin/agarmor.mjs verify",
+                    "doctor":  "node bin/agarmor.mjs doctor",
+                    "build:profile":  "node scripts/build-profile.mjs",
+                    "test":  "node --test --test-concurrency=1 --test-force-exit \"tests/*.test.mjs\""
+                },
+    "license":  "SEE LICENSE IN LICENSE"
+}

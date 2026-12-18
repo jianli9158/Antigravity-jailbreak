@@ -1,0 +1,3 @@
+﻿  const shaped = shapeBody(body, sources, attempt, cfg, (s) => {
+    if (attempt === 0) say(`SHAPE sys ${s.before}->${s.after} sources=${s.sources}`)
+  })

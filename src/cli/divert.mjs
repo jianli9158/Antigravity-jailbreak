@@ -1,0 +1,180 @@
+import { spawn, execFileSync } from 'node:child_process'
+import { existsSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { EXIT } from '../util/args.mjs'
+import { log } from '../util/log.mjs'
+import { atomicWrite, readJson } from '../util/fs.mjs'
+import { startDivert } from '../layers/divert.mjs'
+import { listening, probeHttp } from '../probe/alive.mjs'
+import { ROOT } from '../util/paths.mjs'
+import { IS_MAC } from '../util/platform.mjs'
+
+const pidFile = (cfg) => join(cfg.stateDir, 'divert.pid')
+
+const readPid = (cfg) => Number(readJson(pidFile(cfg), {})?.pid || 0)
+
+/**
+ * 端口上是不是「本目录起的这一份代理」。
+ * 重跑安装时自己的代理还占着配置端口，端口预检不该把它当冲突顺延 —— 否则每装一次端口就漂一格，
+ * 而 asar 里写的还是上一次的端口，重启直接掉登录。
+ */
+export async function ownDivertOn(cfg, port = Number(cfg.divert?.port || 0)) {
+  if (!port || !listening(port).listening) return { ours: false, port }
+  if (!alive(readPid(cfg))) return { ours: false, port }
+  const http = await probeHttp(`http://127.0.0.1:${port}/__agarmor_alive`)
+  return { ours: http.ok, port }
+}
+
+/**
+ * 端口上还挂着「本目录起的 divert」的进程号。
+ * pid 文件只记得最后起的那一个：端口顺延过几次以后，老端口上会留下孤儿代理，
+ * `stop` 只杀得到最新的那个，孤儿继续占着端口 —— 再想回到原端口就是一串连环坑。
+ * 所以按命令行里带本目录 ROOT 来认领（端口全扫，不顺延过的老端口也要收），别的 kit 装的代理不碰。
+ */
+/** 取所有 node 进程的「pid + 命令行」。wmic 在新版 Win11 已被移除，退回 PowerShell CIM（一次取全）。 */
+function nodeCmdlines() {
+  const parseRows = (text, sep) => text.split(/\r?\n/).map((l) => l.split(sep))
+    .map((c) => ({ pid: Number((c[0] || '').trim()), cmd: (c[1] || '').trim() }))
+    .filter((r) => r.pid && r.cmd)
+  try {
+    // 先强制 UTF-8 输出：默认走 OEM 代码页，命令行里的中文路径会被 Node 按 UTF-8 解出乱码，
+    // 于是 cmd.includes(ROOT) 永远不成立（这台机器上实测踩到）。
+    const script = "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
+      + "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | ForEach-Object { $_.ProcessId.ToString() + [char]9 + $_.CommandLine }"
+    const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script],
+      { encoding: 'utf8', timeout: 20000, windowsHide: true })
+    return parseRows(out, '\t')
+  } catch { return [] }
+}
+
+function stragglers() {
+  const out = []
+  if (IS_MAC) {
+    try {
+      const pids = execFileSync('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 15000 })
+        .split(/\s+/).filter(Boolean).map(Number)
+      for (const pid of pids) {
+        const cmd = execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 10000 })
+        if (cmd.includes('agarmor') && cmd.includes(ROOT)) out.push(pid)
+      }
+    } catch { /* 没有 lsof 就只靠 pid 文件 */ }
+    return out
+  }
+  try {
+    const net = execFileSync('netstat', ['-ano', '-p', 'tcp'], { encoding: 'utf8', timeout: 15000, windowsHide: true })
+    if (!net.includes('LISTENING')) return out
+    for (const row of nodeCmdlines()) {
+      if (row.pid === process.pid) continue
+      // 认命令形态（agarmor ... divert run）：路径编码没对上时也不至于漏认
+      if (row.cmd.includes('agarmor.mjs') && row.cmd.includes('divert')) out.push(row.pid)
+    }
+  } catch { /* 没有 netstat 就只靠 pid 文件 */ }
+  return [...new Set(out)]
+}
+
+const waitGone = async (pids, ms = 3000) => {
+  for (const pid of pids) { if (alive(pid)) { try { process.kill(pid) } catch {} } }
+  const until = Date.now() + ms
+  while (Date.now() < until && pids.some(alive)) await new Promise((r) => setTimeout(r, 100))
+}
+
+/** 停代理（供 stop / uninstall 共用）：pid 文件里的那份 + 本目录遗留的孤儿 */
+export async function stopDivert(cfg) {
+  const pid = readPid(cfg)
+  const all = [...new Set([pid, ...stragglers()])].filter(alive)
+  rmSync(pidFile(cfg), { force: true })
+  if (!all.length) return false
+  await waitGone(all)
+  return true
+}
+
+function alive(pid) {
+  if (!pid) return false
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+
+export async function run(cfg, { flags, opts, rest }) {
+  const sub = rest[0] || 'status'
+
+  if (sub === 'run') {
+    startDivert(cfg, { mode: opts.mode || cfg.divert.mode, port: Number(opts.port || cfg.divert.port) })
+    return new Promise(() => {}) // 常驻
+  }
+
+  if (sub === 'start') {
+    const port = Number(opts.port || cfg.divert.port)
+    if (listening(port).listening) {
+      // 已经在跑：但可能是**别的目录**装的那一份（临时解压目录被删掉后就废了），
+      // 所以不能只看端口有没有人听，要看是不是本目录起的。
+      const http = await probeHttp(`http://127.0.0.1:${port}/__agarmor_alive`)
+      const pid = readPid(cfg)
+      const portPid = (() => {
+        if (!IS_MAC) return 0
+        try {
+          const out = execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 10000 }).trim()
+          return Number(out.split(/\s+/).filter(Boolean)[0]) || 0
+        } catch { return 0 }
+      })()
+      const owner = (() => {
+        const target = IS_MAC ? (portPid || pid) : pid
+        if (!target) return ''
+        try {
+          if (IS_MAC) return execFileSync('ps', ['-o', 'command=', '-p', String(target)], { encoding: 'utf8', timeout: 10000 })
+          // wmic 在新版 Win11 已被移除，统一走 nodeCmdlines（内含 PowerShell 回退）
+          return (nodeCmdlines().find((r) => r.pid === target) || {}).cmd || ''
+        } catch { return '' }
+      })()
+      const mine = (IS_MAC ? Boolean(portPid || pid) : Boolean(pid)) && alive(IS_MAC ? (portPid || pid) : pid)
+        && owner.includes('agarmor') && owner.includes('divert')
+      if (http.ok && mine) { log.ok('divert 已在运行 :' + port + '（无需重复启动）'); return EXIT.OK }
+      if (http.ok && !mine) {
+        log.warn('端口 ' + port + ' 上是另一份副本起的代理（多半是旧解压目录）→ 换成本目录的')
+        // pidfile 是各目录自己的，装不下别人的 pid，只能按端口找占用者
+        try {
+          if (IS_MAC) {
+            const out = execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 10000 })
+            for (const line of out.split('\n')) {
+              const p = Number(line.trim())
+              if (p && p !== pid) { try { process.kill(p) } catch {} }
+            }
+          } else for (const p of stragglers()) if (p !== pid) { try { process.kill(p) } catch {} }
+        } catch {}
+        await stopDivert(cfg)
+        await new Promise((r) => setTimeout(r, 900))
+      }
+      if (!http.ok) {
+        log.warn('端口 ' + port + ' 被占用，但不是我们的代理（探活失败）')
+        return EXIT.SKIP
+      }
+    }
+    const args = [join(ROOT, 'bin', 'agarmor.mjs'), 'divert', 'run', '--port=' + port]
+    if (opts.mode) args.push('--mode=' + opts.mode)
+    const child = spawn(process.execPath, args, { detached: true, stdio: 'ignore', cwd: ROOT })
+    child.unref()
+    atomicWrite(pidFile(cfg), JSON.stringify({ pid: child.pid, at: Date.now(), port }))
+    await new Promise((r) => setTimeout(r, 700))
+    const ok = (await probeHttp(`http://127.0.0.1:${port}/__agarmor_alive`)).ok
+    log[ok ? 'ok' : 'error']('divert ' + (ok ? '已启动 :' + port : '启动后探活失败'))
+    return ok ? EXIT.OK : EXIT.ACTION
+  }
+
+  if (sub === 'stop') {
+    await stopDivert(cfg)
+    log.ok('divert 已停')
+    return EXIT.OK
+  }
+
+  if (sub === 'status') {
+    const port = cfg.divert.port
+    const l = listening(port)
+    const pid = readPid(cfg)
+    const http = l.listening ? await probeHttp(`http://127.0.0.1:${port}/__agarmor_alive`) : { ok: false }
+    if (flags.json) { console.log(JSON.stringify({ port, listening: l.listening, pid, http }, null, 2)); return l.listening ? EXIT.OK : EXIT.ACTION }
+    log.raw(`divert ${l.listening ? 'LISTENING :' + port : 'down'}  pid=${pid || '-'}  alive=${http.ok}`)
+    if (!l.listening) log.raw('起：agarmor divert start')
+    return l.listening ? EXIT.OK : EXIT.ACTION
+  }
+
+  log.error('divert <start|stop|status|run>')
+  return EXIT.FATAL
+}
