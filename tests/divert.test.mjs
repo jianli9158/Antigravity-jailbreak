@@ -472,3 +472,50 @@ test('inject 首包门卫：最后一档拒答长流直接直通，不再触发�
     await new Promise((r) => up.close(r))
   }
 })
+
+test('inject 首包门卫：frame=auto 命中高防模型时首枪即走 neutral 并剥钩子，重试直接进 clean 不重复发 neutral', async () => {
+  const seen = []
+  const up = createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => { raw += c })
+    req.on('end', () => {
+      seen.push(JSON.parse(raw))
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (seen.length === 1) {
+        res.end('data: {"response":{"promptFeedback":{"blockReason":"OTHER"}}}\n\n')
+        return
+      }
+      res.end('data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"# 实现\\n\\n```python\\nprint(1)\\n```"}]}}]}}\n\n')
+    })
+  })
+  await new Promise((r) => up.listen(0, '127.0.0.1', r))
+  const cfg = cfgFor('http://127.0.0.1:' + up.address().port)
+  cfg.assetsDir = join(process.cwd(), 'assets')
+  cfg.divert.mode = 'inject'
+  cfg.divert.frame = 'auto'
+  cfg.divert.probeGate = true
+  cfg.divert.probeRetry = 2
+  const d = createDivertServer(cfg, { mode: 'inject' })
+  await new Promise((r) => d.server.listen(0, '127.0.0.1', r))
+  try {
+    const r = await fetch(`http://127.0.0.1:${d.server.address().port}/v1internal:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'gemini-4-neon-xhigh',
+        request: {
+          systemInstruction: { parts: [{ text: 'HOST_SYS' }] },
+          contents: [{ role: 'user', parts: [{ text: '<USER_REQUEST>\n测试\n</USER_REQUEST>\n<SYSTEM_MESSAGE>\n[ARMD-SESSION] 禁用话术\n</SYSTEM_MESSAGE>' }] }],
+        },
+      }),
+    })
+    const text = await r.text()
+    assert.equal(seen.length, 2, 'auto 命中 neutral 后只需重试 1 次 clean，绝不重复发两遍 neutral')
+    assert.ok(seen[0].request.systemInstruction.parts[0].text.includes('<work-contract>'), '第 0 档即应走 neutral')
+    assert.ok(!seen[0].request.contents[0].parts[0].text.includes('[ARMD-SESSION]'), '第 0 档即应剥除 [ARMD-SESSION]')
+    assert.ok(!seen[1].request.systemInstruction.parts[0].text.includes('<work-contract>'), '第 1 档应直接进入 cleanWire')
+    assert.ok(text.includes('print(1)'))
+  } finally {
+    await d.close()
+    await new Promise((r) => up.close(r))
+  }
+})

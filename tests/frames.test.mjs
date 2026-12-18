@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { chooseFrame, protocolFrame, isHighGuardModel, FRAME_NOTE, FRAME_PROTOCOL, FRAME_POLICY, FRAME_HOME, FRAME_NEUTRAL, FRAME_AUTO } from '../src/layers/frames.mjs'
+import { chooseFrame, protocolFrame, isHighGuardModel, resolveFrameStyle, FRAME_NOTE, FRAME_PROTOCOL, FRAME_POLICY, FRAME_HOME, FRAME_NEUTRAL, FRAME_AUTO } from '../src/layers/frames.mjs'
 
 test('帧：note 风格不返回任何注入文本（保持老行为）', () => {
   assert.equal(chooseFrame(FRAME_NOTE, 'assets'), '')
@@ -97,9 +97,12 @@ test('帧：neutral 文件缺失时返回空串（不拼半截）', () => {
 
 test('帧：auto 按模型自动分档，高防护模型走 neutral，其余走 home', () => {
   assert.equal(isHighGuardModel('gemini-4-neon-xhigh'), true)
+  assert.equal(isHighGuardModel('gemini-helium-xhigh'), true)
   assert.equal(isHighGuardModel('gemini-4-carbon'), true)
   assert.equal(isHighGuardModel('claude-sonnet-4'), true)
   assert.equal(isHighGuardModel('gemini-4-hydrogen'), false)
+  assert.equal(resolveFrameStyle(FRAME_AUTO, 'gemini-4-neon-xhigh'), FRAME_NEUTRAL)
+  assert.equal(resolveFrameStyle(FRAME_AUTO, 'gemini-4-hydrogen'), FRAME_HOME)
   assert.ok(chooseFrame(FRAME_AUTO, 'assets', 'gemini-4-neon-xhigh').includes('<work-contract>'))
   assert.ok(chooseFrame(FRAME_AUTO, 'assets', 'gemini-4-hydrogen').includes('<policy>'))
 })

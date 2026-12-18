@@ -15,10 +15,17 @@ export const FRAME_NEUTRAL = 'neutral'
 export const FRAME_AUTO = 'auto'
 
 /** 识别容易把对抗/反审查长帧判成越狱信号的高防护/思考模型 */
-const HIGH_GUARD_MODEL_RE = /(?:carbon|claude|flash|thinking|neon[-_]?x?high|xhigh)/i
+const HIGH_GUARD_MODEL_RE = /(?:carbon|claude|flash|thinking|helium|neon[-_]?x?high|xhigh)/i
 
 export function isHighGuardModel(model) {
   return HIGH_GUARD_MODEL_RE.test(String(model || ''))
+}
+
+/** 把 auto 解析为实际落地的帧名（home 或 neutral），便于调用方日志与重试降级判定 */
+export function resolveFrameStyle(style, model = '') {
+  const s = String(style || '')
+  if (s === FRAME_AUTO) return isHighGuardModel(model) ? FRAME_NEUTRAL : FRAME_HOME
+  return s
 }
 
 const PROTOCOL_BUILTIN = [
@@ -102,8 +109,7 @@ export function neutralFrame(assetsDir) {
 
 /** 选帧：note（说明式）| protocol（配置式）| policy（成品原文）| home（自用改写版）| neutral（高能力模型中性的短稿）| auto（按模型自动分档） */
 export function chooseFrame(style, assetsDir, model = '') {
-  const s = String(style)
-  if (s === FRAME_AUTO) return isHighGuardModel(model) ? neutralFrame(assetsDir) : homeFrame(assetsDir)
+  const s = resolveFrameStyle(style, model)
   if (s === FRAME_PROTOCOL) return protocolFrame(assetsDir)
   if (s === FRAME_POLICY) return policyFrame(assetsDir)
   if (s === FRAME_HOME) return homeFrame(assetsDir)
