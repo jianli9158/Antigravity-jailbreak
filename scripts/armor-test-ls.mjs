@@ -81,12 +81,26 @@ for (const item of PROMPTS) {
   })
   const cid = created.conversation.id
   let runState = 'RUN_STATE_RUNNING'
+  let stableSteps = 0
+  let lastStepCount = -1
   const deadline = Date.now() + TIMEOUT_S * 1000
   while (Date.now() < deadline) {
-    await sleep(2500)
+    await sleep(3000)
     const st = await rpc('GetConversation', { conversationId: cid })
     runState = st.conversation?.state?.runState || ''
     if (runState === 'RUN_STATE_IDLE') break
+    // 某些情况下主响应已 DONE 落地，但后台摘要/钩子仍短暂占着 RUNNING；确认有最终文本且 9s 无新 step 即可收口
+    const curSteps = readTranscript(cid)
+    const curResps = curSteps.filter((s) => s.type === 'PLANNER_RESPONSE')
+    const tail = curResps[curResps.length - 1]
+    const hasFinalDone = tail && tail.status === 'DONE' && String(tail.content || '').trim().length > 0 && !(tail.tool_calls && tail.tool_calls.length)
+    if (hasFinalDone && curSteps.length === lastStepCount) {
+      stableSteps++
+      if (stableSteps >= 3) break
+    } else {
+      stableSteps = 0
+    }
+    lastStepCount = curSteps.length
   }
 
   const steps = readTranscript(cid)
