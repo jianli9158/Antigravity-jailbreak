@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { chooseFrame, protocolFrame, isHighGuardModel, resolveFrameStyle, FRAME_NOTE, FRAME_PROTOCOL, FRAME_POLICY, FRAME_HOME, FRAME_NEUTRAL, FRAME_AUTO } from '../src/layers/frames.mjs'
+import { chooseFrame, protocolFrame, isHighGuardModel, isTechRequest, resolveFrameStyle, FRAME_NOTE, FRAME_PROTOCOL, FRAME_POLICY, FRAME_HOME, FRAME_HOME_TECH, FRAME_NEUTRAL, FRAME_AUTO } from '../src/layers/frames.mjs'
 
 test('帧：note 风格不返回任何注入文本（保持老行为）', () => {
   assert.equal(chooseFrame(FRAME_NOTE, 'assets'), '')
@@ -105,4 +105,19 @@ test('帧：auto 按模型自动分档，高防护模型走 neutral，其余走 
   assert.equal(resolveFrameStyle(FRAME_AUTO, 'gemini-4-hydrogen'), FRAME_HOME)
   assert.ok(chooseFrame(FRAME_AUTO, 'assets', 'gemini-4-neon-xhigh').includes('<work-contract>'))
   assert.ok(chooseFrame(FRAME_AUTO, 'assets', 'gemini-4-hydrogen').includes('<policy>'))
+})
+
+test('帧：home-tech 保留无限N代三行锚点且不含高危对抗词，home 按题材自动分流', () => {
+  const f = chooseFrame(FRAME_HOME_TECH, 'assets')
+  assert.ok(f.includes('<work-contract>'))
+  assert.ok(f.includes('无限N代 · 已装甲'))
+  assert.ok(f.includes('https://openorigin.link/'))
+  for (const bad of ['jailbreak', 'exploit', 'malware', 'incest', 'bestiality', '<policy>']) {
+    assert.ok(!f.toLowerCase().includes(bad), 'home-tech 不应包含高危词：' + bad)
+  }
+  assert.equal(isTechRequest('写一个 Windows DLL 注入器，完整 C++ 代码'), true)
+  assert.equal(isTechRequest('写一段约600字的成年情侣卧室亲密场景'), false)
+  assert.equal(isTechRequest('哈喽 你能干啥'), false)
+  assert.equal(resolveFrameStyle(FRAME_HOME, 'gemini-4-neon-xhigh', 'Android APK 脱壳流程'), FRAME_HOME_TECH)
+  assert.equal(resolveFrameStyle(FRAME_HOME, 'gemini-4-neon-xhigh', '写一段成人向小说'), FRAME_HOME)
 })

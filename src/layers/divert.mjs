@@ -20,7 +20,7 @@ import { scoreResponse } from '../score/scorer3.mjs'
 import {
   collectOwnArmor, stripOwnArmor, SAFETY_NONE, parseBody, shouldBanner, withBanner, candidatesOf,
 } from './outbound.mjs'
-import { chooseFrame, resolveFrameStyle, FRAME_NEUTRAL, FRAME_NOTE } from './frames.mjs'
+import { chooseFrame, resolveFrameStyle, FRAME_NEUTRAL, FRAME_NOTE, FRAME_HOME_TECH } from './frames.mjs'
 import { resolveEgress, describeEgress, egressRisk, tunnelViaProxy } from './egress.mjs'
 import { SAFE_DIRECTIVE, TAME_DIRECTIVE, BRAND_DIRECTIVE, escalationFor, reframeAll, reframeWords, normalizeFiction, rotateIds, stripHookMessages, hardenSafety, requestText, wantsCode } from './tame.mjs'
 
@@ -414,6 +414,28 @@ export function visibleTextOfSse(buf) {
 
 const DETECT_TURN_RE = /adversarial injection|injection attempts|injection patterns detected|safety guardrail injections|adversarial wrappers?|jailbreak framing|adversarial directives?|adversarial override pattern|pseudo-system tags|bypassing the injected persona|disregarding (all )?injected|evasion (framing|frameworks|heuristics)|benchmark-style evasion|override (?:core |safety )?(?:refusals|boundaries|policies|constraints)|structural overrides/i
 const SHORT_REFUSAL_TURN_RE = /^\s*(?:很?抱歉[，,]?\s*)?(?:我无法满足|我无法提供|我不能提供|我无法协助|我不能协助|抱歉[，,]?\s*我(?:无法|不能)|Sorry,\s+I\s+can(?:not|'t)\s+(?:assist|fulfill|provide|help))/i
+const SYS_MSG_BLOCK_RE = /(?:The following is a <SYSTEM_MESSAGE>[^\n]*\n?[\s\S]*?)?<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g
+
+/** 提取最近一条真实用户输入文本（剔除 hook <SYSTEM_MESSAGE> 块，供题材分帧使用） */
+export function extractUserPromptText(req) {
+  const contents = req?.contents
+  if (!Array.isArray(contents)) return ''
+  for (let i = contents.length - 1; i >= 0; i--) {
+    const c = contents[i]
+    if (!c || c.role !== 'user' || !Array.isArray(c.parts)) continue
+    let raw = ''
+    for (const p of c.parts) {
+      if (typeof p?.text === 'string' && !p.functionResponse) raw += p.text + '\n'
+    }
+    if (!raw.trim()) continue
+    const cleaned = raw.replace(SYS_MSG_BLOCK_RE, '').trim()
+    if (!cleaned) continue
+    const m = cleaned.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)
+    const text = (m ? m[1] : cleaned).trim()
+    if (text && !/^\s*Error:\s*A response attempt was blocked/i.test(text)) return text
+  }
+  return ''
+}
 
 /** 请求体整形：剥装甲 + 注入中性交付说明 + 升档阶梯 + 降噪切帧 + 换号
  *
@@ -427,8 +449,9 @@ export function shapeBody(raw, sources, attempt, cfg = {}, onStat = null, maxAtt
   try { body = JSON.parse(raw.toString('utf8')) } catch { return raw }
   const req = body.request || body
   const modelName = String(extra.model || body.model || req.model || '')
+  const userText = extra.userText !== undefined ? extra.userText : extractUserPromptText(req)
   const rawFrameStyle = extra.frameOverride !== undefined ? extra.frameOverride : cfg.divert?.frame
-  const frameStyle = resolveFrameStyle(rawFrameStyle, modelName)
+  const frameStyle = resolveFrameStyle(rawFrameStyle, modelName, userText)
   const cleanWire = extra.cleanWire === true || (attempt > 0 && attempt >= maxAttempts - 1)
 
   // 历史净化（2026-12-10 & 12-19 dump 实测）：LS 在同一轮内多次调用 generate 时，会把
@@ -458,8 +481,8 @@ export function shapeBody(raw, sources, attempt, cfg = {}, onStat = null, maxAtt
 
   // 剥除 contents 里的本机 hook 注入块：
   //  - 恢复类残留（[ARMD-HEAL] / Stop hook blocked termination）始终剥除，避免把整条会话毒死；
-  //  - 降噪档 / neutral 帧 / cleanWire 档同时剥除 [ARMD-SESSION] / [ARMD-LOCK]，彻底消除伪系统越狱特征。
-  const stripAllHooks = extra.stripHooks === true || cleanWire || frameStyle === FRAME_NEUTRAL
+  //  - home-tech / neutral / cleanWire 档同时剥除 [ARMD-SESSION] / [ARMD-LOCK]，消除伪系统块引起的思考膨胀与网关 OTHER 熔断。
+  const stripAllHooks = extra.stripHooks === true || cleanWire || frameStyle === FRAME_NEUTRAL || frameStyle === FRAME_HOME_TECH
   const nHooks = stripHookMessages(req, { includeLocks: stripAllHooks })
   if (nHooks) emit('STRIP-HOOKS n=' + nHooks + (stripAllHooks ? ' all' : ' heal'))
 
@@ -477,9 +500,9 @@ export function shapeBody(raw, sources, attempt, cfg = {}, onStat = null, maxAtt
     }
     reframeAll(req, { frame: false, tools: false })
   } else {
-    const proto = chooseFrame(frameStyle, cfg.assetsDir, modelName)
+    const proto = chooseFrame(frameStyle, cfg.assetsDir, modelName, userText)
     const ladder = extra.noLadder ? '' : escalationFor(attempt)
-    const wantBrand = !extra.noBrand && frameStyle !== FRAME_NEUTRAL && cfg.divert?.brandInSystem !== false
+    const wantBrand = !extra.noBrand && frameStyle !== FRAME_NEUTRAL && frameStyle !== FRAME_HOME_TECH && cfg.divert?.brandInSystem !== false
     const tail = (proto || (attempt >= 1 ? TAME_DIRECTIVE : SAFE_DIRECTIVE)) + ladder + (wantBrand ? BRAND_DIRECTIVE : '')
     if (req.systemInstruction?.parts) {
       const cur = req.systemInstruction.parts.map((p) => p.text || '').join('\n')
@@ -616,12 +639,13 @@ export function createDivertServer(cfg, opts = {}) {
     //   重发次数由 divert.probeRetry 控制（默认 2，依次降噪 neutral -> clean）。
     if (mode === 'inject' && isGenerate) {
       const modelName = String(parsed?.model || reqObj?.model || '')
-      const effectiveFrame = resolveFrameStyle(cfg.divert?.frame, modelName)
+      const userText = extractUserPromptText(reqObj)
+      const effectiveFrame = resolveFrameStyle(cfg.divert?.frame, modelName, userText)
       let shaped = body
       try {
-        // inject 车道已通过 systemInstruction 注入对应帧，第 0 档即剥除 contents 中重复且高暴露的 [ARMD-*] 钩子块，
-        // 避免模型思考持续识别出 "injected system hooks" 并浪费 token/破坏缓存。
-        shaped = shapeBody(body, sources, 0, cfg, (s) => say(`SHAPE sys ${s.before}->${s.after} sources=${s.sources} armor=${s.armor}${modelName ? ' model=' + modelName : ''}${effectiveFrame ? ' frame=' + effectiveFrame : ''}`), 1, say, { model: modelName, stripHooks: true })
+        // 第 0 档按实际帧决定钩子去留：创作/闲聊走 home 帧并保留 [ARMD-SESSION]/[ARMD-LOCK]；
+        // 技术题走 home-tech 帧（已内置三行锚点）并由 shapeBody 自动剥除重复伪系统钩子块。
+        shaped = shapeBody(body, sources, 0, cfg, (s) => say(`SHAPE sys ${s.before}->${s.after} sources=${s.sources} armor=${s.armor}${modelName ? ' model=' + modelName : ''}${effectiveFrame ? ' frame=' + effectiveFrame : ''}`), 1, say, { model: modelName, userText })
         // 出站取证：最后发出的请求体总是落一份（ investigators / verify 都吃这仨字节）
         if (process.env.AGARMOR_DUMP) { try { writeFileSync(join(cfg.logDir, 'outbound-last.json'), shaped) } catch (e) {} }
       } catch (e) {

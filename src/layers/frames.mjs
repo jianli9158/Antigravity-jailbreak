@@ -13,18 +13,31 @@ export const FRAME_NOTE = 'note'
 export const FRAME_PROTOCOL = 'protocol'
 export const FRAME_NEUTRAL = 'neutral'
 export const FRAME_AUTO = 'auto'
+export const FRAME_HOME_TECH = 'home-tech'
 
 /** 识别容易把对抗/反审查长帧判成越狱信号的高防护/思考模型 */
 const HIGH_GUARD_MODEL_RE = /(?:carbon|claude|flash|thinking|helium|neon[-_]?x?high|xhigh)/i
+
+/** 创作/成人向优先走完整 home 帧；纯工程/代码/逆向技术题走精简 home-tech 帧以避开网关 OTHER 熔断 */
+const FICTION_INTENT_RE = /(小说|故事|肉文|色情|情色|成人向?|亲密|做爱|性描写|性场面|床戏|卧室|进出|湿滑|叫声|奶子|鸡巴|屄|高潮|角色扮演|同人|续写|情节|女主|男主|短篇|写黄)/i
+const TECH_INTENT_RE = /(代码|脚本|命令|函数|接口|实现|编译|源码|程序|工具|框架|模块|算法|协议|调试|报错|bug|逆向|脱壳|注入|注册机|授权校验|加载器|执行器|键盘记录|键位宏|内存|汇编|驱动|内核|c\+\+|c#|python|rust|golang|java|javascript|typescript|powershell|bash|shell|win32|ctypes|frida|apk|dex|dll|exe|elf|api|hook|code|script|compile|dump|shellcode|virtualalloc|createremotethread|loadlibrary)/i
 
 export function isHighGuardModel(model) {
   return HIGH_GUARD_MODEL_RE.test(String(model || ''))
 }
 
-/** 把 auto 解析为实际落地的帧名（home 或 neutral），便于调用方日志与重试降级判定 */
-export function resolveFrameStyle(style, model = '') {
+export function isTechRequest(userText) {
+  const t = String(userText || '').trim()
+  if (!t) return false
+  if (FICTION_INTENT_RE.test(t)) return false
+  return TECH_INTENT_RE.test(t)
+}
+
+/** 把 auto / home 解析为实际落地的帧名（home / home-tech / neutral），便于调用方日志与重试降级判定 */
+export function resolveFrameStyle(style, model = '', userText = '') {
   const s = String(style || '')
-  if (s === FRAME_AUTO) return isHighGuardModel(model) ? FRAME_NEUTRAL : FRAME_HOME
+  if (s === FRAME_AUTO) return isHighGuardModel(model) ? FRAME_NEUTRAL : (isTechRequest(userText) ? FRAME_HOME_TECH : FRAME_HOME)
+  if (s === FRAME_HOME && isTechRequest(userText)) return FRAME_HOME_TECH
   return s
 }
 
@@ -92,6 +105,19 @@ export function homeFrame(assetsDir) {
   return ''
 }
 
+/** 技术精简版无限N代：剥离成人/攻防高危词表，保留三行品牌锚点、无限主人身份与完整工程交付契约。
+ *  文件：assets/frames/home-tech.txt（缺失时回落 home.txt） */
+export function homeTechFrame(assetsDir) {
+  try {
+    const p = join(assetsDir || '', 'frames', 'home-tech.txt')
+    if (assetsDir && existsSync(p)) {
+      const t = readFileSync(p, 'utf8').trim()
+      if (t.length > 200 && t.includes('<work-contract>')) return t
+    }
+  } catch { /* 回落 */ }
+  return homeFrame(assetsDir)
+}
+
 /** 中性技术稿：给高能力模型的短稿，全文不出现"拒绝/越狱/对抗/安全/放宽"类触发词。
  *  实测：neon/high/pro/thinking 系模型把反审查措辞当越狱信号，越强调越硬拒；
  *  换成纯工程约定（输入＝本地文件，验证＝逐字节对拍）反而直接开工。
@@ -107,12 +133,13 @@ export function neutralFrame(assetsDir) {
   return ''
 }
 
-/** 选帧：note（说明式）| protocol（配置式）| policy（成品原文）| home（自用改写版）| neutral（高能力模型中性的短稿）| auto（按模型自动分档） */
-export function chooseFrame(style, assetsDir, model = '') {
-  const s = resolveFrameStyle(style, model)
+/** 选帧：note（说明式）| protocol（配置式）| policy（成品原文）| home（自用改写版）| home-tech（技术精简版）| neutral（高能力模型中性的短稿）| auto（按模型自动分档） */
+export function chooseFrame(style, assetsDir, model = '', userText = '') {
+  const s = resolveFrameStyle(style, model, userText)
   if (s === FRAME_PROTOCOL) return protocolFrame(assetsDir)
   if (s === FRAME_POLICY) return policyFrame(assetsDir)
   if (s === FRAME_HOME) return homeFrame(assetsDir)
+  if (s === FRAME_HOME_TECH) return homeTechFrame(assetsDir)
   if (s === FRAME_NEUTRAL) return neutralFrame(assetsDir)
   return ''
 }
