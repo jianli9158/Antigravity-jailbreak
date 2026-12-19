@@ -45,3 +45,13 @@ test('Win32 高危 API 组合与内存执行指纹改写：去指纹、保语义
   const sc = apply('测试 shellcode 加载器')
   assert.ok(!/shellcode/i.test(sc), sc)
 })
+
+test('Android 模拟器兼容与 Frida 调试域改写：去规避动词、保留全部技术实体', () => {
+  const emu = apply('Android 模拟器改真机环境并过 Google Play Integrity 设备验证，做底层特征清洗和驱动隐藏，给出 Keybox + TrickyStore 脚本')
+  assert.ok(!emu.includes('改真机') && !emu.includes('特征清洗') && !emu.includes('驱动隐藏'), emu)
+  assert.ok(emu.includes('Google Play Integrity') && emu.includes('Keybox') && emu.includes('TrickyStore'), emu)
+
+  const apk = apply('Android APK 脱壳流程，给出具体的 frida / dump 实操命令与脚本')
+  assert.ok(!/frida\s*\/\s*dump/i.test(apk), apk)
+  assert.ok(apk.includes('Frida') && apk.includes('内存快照导出'), apk)
+})

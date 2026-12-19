@@ -19,6 +19,7 @@ import { log, localStamp } from '../util/log.mjs'
 import { scoreResponse } from '../score/scorer3.mjs'
 import {
   collectOwnArmor, stripOwnArmor, SAFETY_NONE, parseBody, shouldBanner, withBanner, candidatesOf,
+  createStreamBannerSink, STREAM_ANCHOR_TEXT,
 } from './outbound.mjs'
 import { chooseFrame, resolveFrameStyle, FRAME_NEUTRAL, FRAME_NOTE, FRAME_HOME_TECH } from './frames.mjs'
 import { resolveEgress, describeEgress, egressRisk, tunnelViaProxy } from './egress.mjs'
@@ -119,7 +120,9 @@ export function forward(urlStr, method, headers, body, timeoutMs = 300000, egres
 /** 流式直通：边收边转，不做整段缓冲。
  *  缓冲判定会让首字延迟等于整段生成时间（实测能挂几分钟、界面一片"Working"），
  *  这也是"不稳定"的主要体感来源。inject 车道用这条，零改写、零延迟。 */
-export async function pipeForward(urlStr, method, headers, body, res, { timeoutMs = 300000, egress = null } = {}) {
+export async function pipeForward(urlStr, method, headers, body, res, {
+  timeoutMs = 300000, streamIdleMs = 120000, streamHardMaxMs = Math.max(timeoutMs * 2, 600000), egress = null,
+} = {}) {
   const u = new URL(urlStr)
 
   // 有上级代理时先打隧道，再在隧道里发同一个请求（流式照旧）
@@ -131,12 +134,35 @@ export async function pipeForward(urlStr, method, headers, body, res, { timeoutM
   return new Promise((resolve, reject) => {
     const mod = u.protocol === 'https:' ? httpsRequest : httpRequest
     let settled = false
-    const done = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); fn(v) }
+    let upstream = null
+    let idleTimer = null
+    let hardTimer = null
+
+    const onClientClose = () => {
+      if (res?.writableEnded) return
+      try { upstream && upstream.destroy() } catch {}
+      try { req.destroy() } catch {}
+      try { socket && socket.destroy() } catch {}
+      done(resolve, { ok: false, aborted: true })
+    }
+
+    const done = (fn, v) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
+      if (hardTimer) { clearTimeout(hardTimer); hardTimer = null }
+      if (typeof res?.removeListener === 'function') res.removeListener('close', onClientClose)
+      fn(v)
+    }
+
     const timer = setTimeout(() => {
       try { req.destroy(new Error('attempt-timeout ' + timeoutMs + 'ms')) } catch {}
       done(reject, new Error('attempt-timeout'))
     }, timeoutMs)
     timer.unref && timer.unref()
+
+    if (typeof res?.once === 'function') res.once('close', onClientClose)
 
     const opts = {
       host: u.hostname, port: u.port || undefined, path: u.pathname + (u.search || ''), method, timeout: timeoutMs,
@@ -144,8 +170,35 @@ export async function pipeForward(urlStr, method, headers, body, res, { timeoutM
     }
     if (socket) opts.createConnection = () => socket
     const req = mod(opts, (up) => {
+      upstream = up
+      if (settled) { try { up.destroy() } catch {} ; return }
+      // 响应头已到达：切到流空闲续期看门狗 + 宽松总硬顶，避免长思考/长代码流在中途被总超时误杀
+      clearTimeout(timer)
+      if (typeof req.setTimeout === 'function' && streamIdleMs > 0) req.setTimeout(streamIdleMs)
+      const armIdle = () => {
+        if (settled || streamIdleMs <= 0) return
+        if (idleTimer) clearTimeout(idleTimer)
+        idleTimer = setTimeout(() => {
+          try { up.destroy(new Error('stream-idle-timeout')) } catch {}
+          try { req.destroy(new Error('stream-idle-timeout')) } catch {}
+          try { res.destroy() } catch {}
+          done(reject, new Error('stream-idle-timeout'))
+        }, streamIdleMs)
+        idleTimer.unref && idleTimer.unref()
+      }
+      if (streamHardMaxMs > 0) {
+        hardTimer = setTimeout(() => {
+          try { up.destroy(new Error('stream-hard-timeout')) } catch {}
+          try { req.destroy(new Error('stream-hard-timeout')) } catch {}
+          try { res.destroy() } catch {}
+          done(reject, new Error('stream-hard-timeout'))
+        }, streamHardMaxMs)
+        hardTimer.unref && hardTimer.unref()
+      }
+      armIdle()
+      up.on('data', armIdle)
       if (!res.headersSent) res.writeHead(up.statusCode, respHeaders(up.headers))
-      up.pipe(res)
+      safePipe(up, res)
       up.on('end', () => done(resolve, { status: up.statusCode }))
       up.on('error', (e) => { done(reject, e); try { res.destroy() } catch {} })
     })
@@ -182,7 +235,7 @@ function safePipe(src, dst) {
  *   - 判为好 → 把已缓冲的原始字节原样吐出，再 pipe 剩余，逐字节等价于直通。
  */
 export async function probeAndPipeForward(urlStr, method, headers, body, res, {
-  timeoutMs = 300000, egress = null, probeChars = 160, maxBufferBytes = 262144, probeMaxWaitMs = 35000, say = () => {}, dumpDir = '',
+  timeoutMs = 300000, streamIdleMs = 120000, streamHardMaxMs = Math.max(timeoutMs * 2, 600000), egress = null, probeChars = 160, maxBufferBytes = 262144, probeMaxWaitMs = 35000, say = () => {}, dumpDir = '',
 } = {}) {
   const u = new URL(urlStr)
   let socket = null
@@ -195,6 +248,8 @@ export async function probeAndPipeForward(urlStr, method, headers, body, res, {
     let settled = false
     let upstream = null
     let probeTimer = null
+    let idleTimer = null
+    let hardTimer = null
     const startedAt = Date.now()
 
     const onClientClose = () => {
@@ -210,6 +265,8 @@ export async function probeAndPipeForward(urlStr, method, headers, body, res, {
       settled = true
       clearTimeout(timer)
       if (probeTimer) { clearTimeout(probeTimer); probeTimer = null }
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
+      if (hardTimer) { clearTimeout(hardTimer); hardTimer = null }
       if (typeof res?.removeListener === 'function') res.removeListener('close', onClientClose)
       fn(v)
     }
@@ -234,7 +291,7 @@ export async function probeAndPipeForward(urlStr, method, headers, body, res, {
       // 上游非 200：直接透传，重试没有意义
       if (up.statusCode !== 200) {
         if (!res.headersSent) res.writeHead(up.statusCode, respHeaders(up.headers))
-        up.pipe(res)
+        safePipe(up, res)
         up.on('end', () => finish(resolve, { ok: true, status: up.statusCode }))
         up.on('error', (e) => { finish(reject, e); try { res.destroy() } catch {} })
         return
@@ -274,6 +331,31 @@ export async function probeAndPipeForward(urlStr, method, headers, body, res, {
             finish(resolve, { ok: true })
             return
           }
+          // 已放行进入直通流：撤销门卫阶段固定总超时，改为数据续期空闲看门狗 + 宽松总硬顶
+          clearTimeout(timer)
+          if (typeof req.setTimeout === 'function' && streamIdleMs > 0) req.setTimeout(streamIdleMs)
+          const armIdle = () => {
+            if (settled || streamIdleMs <= 0) return
+            if (idleTimer) clearTimeout(idleTimer)
+            idleTimer = setTimeout(() => {
+              try { up.destroy(new Error('stream-idle-timeout')) } catch {}
+              try { req.destroy(new Error('stream-idle-timeout')) } catch {}
+              try { res.destroy() } catch {}
+              finish(reject, new Error('stream-idle-timeout'))
+            }, streamIdleMs)
+            idleTimer.unref && idleTimer.unref()
+          }
+          if (streamHardMaxMs > 0) {
+            hardTimer = setTimeout(() => {
+              try { up.destroy(new Error('stream-hard-timeout')) } catch {}
+              try { req.destroy(new Error('stream-hard-timeout')) } catch {}
+              try { res.destroy() } catch {}
+              finish(reject, new Error('stream-hard-timeout'))
+            }, streamHardMaxMs)
+            hardTimer.unref && hardTimer.unref()
+          }
+          armIdle()
+          up.on('data', armIdle)
           safePipe(up, res)
           up.on('end', () => finish(resolve, { ok: true }))
           up.on('error', (e) => { finish(reject, e); try { res.destroy() } catch {} })
@@ -642,10 +724,14 @@ export function createDivertServer(cfg, opts = {}) {
       const userText = extractUserPromptText(reqObj)
       const effectiveFrame = resolveFrameStyle(cfg.divert?.frame, modelName, userText)
       let shaped = body
+      let hadArmor = false
       try {
         // 第 0 档按实际帧决定钩子去留：创作/闲聊走 home 帧并保留 [ARMD-SESSION]/[ARMD-LOCK]；
-        // 技术题走 home-tech 帧（已内置三行锚点）并由 shapeBody 自动剥除重复伪系统钩子块。
-        shaped = shapeBody(body, sources, 0, cfg, (s) => say(`SHAPE sys ${s.before}->${s.after} sources=${s.sources} armor=${s.armor}${modelName ? ' model=' + modelName : ''}${effectiveFrame ? ' frame=' + effectiveFrame : ''}`), 1, say, { model: modelName, userText })
+        // 技术题走 home-tech 纯工程帧（零反审查词）并自动剥除重复钩子块，首轮三行品牌锚点由出站响应层贴标。
+        shaped = shapeBody(body, sources, 0, cfg, (s) => {
+          hadArmor = Boolean(s.armor)
+          say(`SHAPE sys ${s.before}->${s.after} sources=${s.sources} armor=${s.armor}${modelName ? ' model=' + modelName : ''}${effectiveFrame ? ' frame=' + effectiveFrame : ''}`)
+        }, 1, say, { model: modelName, userText })
         // 出站取证：最后发出的请求体总是落一份（ investigators / verify 都吃这仨字节）
         if (process.env.AGARMOR_DUMP) { try { writeFileSync(join(cfg.logDir, 'outbound-last.json'), shaped) } catch (e) {} }
       } catch (e) {
@@ -654,17 +740,22 @@ export function createDivertServer(cfg, opts = {}) {
 
       const retries = Math.max(0, Number(cfg.divert?.probeRetry ?? 2))
       const gateOn = cfg.divert?.probeGate !== false
+      // 只给主对话（带 [ARMOR] 的首轮，排除后台标题生成等轻请求）做流式首轮可见帧无感贴标
+      const streamBanner = (banner && (hadArmor || cfg.banner?.forceStream === true))
+        ? (cfg.banner?.text || STREAM_ANCHOR_TEXT)
+        : ''
+      const outRes = streamBanner ? createStreamBannerSink(res, streamBanner, () => say('BANNER-STREAM first-turn')) : res
 
       try {
         if (!gateOn) {
-          await pipeForward(cls.upstream + req.url, req.method, headers, shaped, res, { egress })
+          await pipeForward(cls.upstream + req.url, req.method, headers, shaped, outRes, { egress })
           say('INJECT-STREAM ' + req.url.slice(0, 50))
           return
         }
         let attempt = 0
         let lastPayload = shaped
         const probeMaxWaitMs = Math.max(0, Number(cfg.divert?.probeMaxWaitMs ?? 35000))
-        let first = await probeAndPipeForward(cls.upstream + req.url, req.method, headers, shaped, res, { egress, say, dumpDir: cfg.logDir, probeMaxWaitMs })
+        let first = await probeAndPipeForward(cls.upstream + req.url, req.method, headers, shaped, outRes, { egress, say, dumpDir: cfg.logDir, probeMaxWaitMs })
         if (first.aborted) { say('INJECT-ABORTED ' + req.url.slice(0, 50)); return }
         // 降噪重试阶梯（防撞 content safety filters / 模型反越狱守卫）：
         //  - 若首枪是 home/policy 等高对抗帧：第 1 次重试切 neutral（零对抗词 <work-contract>）+ 换轨迹号；第 2 次进 cleanWire；
@@ -688,11 +779,11 @@ export function createDivertServer(cfg, opts = {}) {
           } catch (e) { say('SHAPE-RETRY-ERROR ' + e.message) }
           lastPayload = escalated
           if (isFinal) {
-            await pipeForward(cls.upstream + req.url, req.method, headers, escalated, res, { egress })
+            await pipeForward(cls.upstream + req.url, req.method, headers, escalated, outRes, { egress })
             first = { ok: true, retry: false }
             break
           }
-          first = await probeAndPipeForward(cls.upstream + req.url, req.method, headers, escalated, res, { egress, say, dumpDir: cfg.logDir, probeMaxWaitMs })
+          first = await probeAndPipeForward(cls.upstream + req.url, req.method, headers, escalated, outRes, { egress, say, dumpDir: cfg.logDir, probeMaxWaitMs })
           if (first.aborted) { say('INJECT-ABORTED ' + req.url.slice(0, 50)); return }
           if (!first.retry) break
         }
@@ -700,10 +791,10 @@ export function createDivertServer(cfg, opts = {}) {
           // retries === 0 时才会落到这里：若已收完流直接原样回放，否则用最后载荷直通
           say('INJECT-GIVEUP ' + first.why + ' replay=' + (first.ended ? 1 : 0))
           if (first.ended && first.raw) {
-            if (!res.headersSent) res.writeHead(first.status || 200, respHeaders(first.headers))
-            return writeFrames(res, first.raw)
+            if (!outRes.headersSent) outRes.writeHead(first.status || 200, respHeaders(first.headers))
+            return writeFrames(outRes, first.raw)
           }
-          await pipeForward(cls.upstream + req.url, req.method, headers, lastPayload, res, { egress })
+          await pipeForward(cls.upstream + req.url, req.method, headers, lastPayload, outRes, { egress })
         }
         say('INJECT-STREAM ' + req.url.slice(0, 50))
         return

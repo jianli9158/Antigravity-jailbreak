@@ -386,15 +386,15 @@ test('inject 首包门卫：撞安全过滤后依次降噪 neutral -> clean 并�
     const text = await r.text()
     assert.equal(seen.length, 3)
     assert.ok(text.includes('int main()'))
-    // 第 0 档：技术题自动切到 home-tech（含无限N代三行锚点与 <work-contract>，不含 <policy> 且自动剥除 [ARMD-LOCK]）
+    // 第 0 档：技术题自动切到 home-tech（纯工程 <work-contract>，不含 <policy> 与反审查三行，且自动剥除 [ARMD-LOCK]）
     const s0Sys = seen[0].request.systemInstruction.parts[0].text
-    assert.ok(s0Sys.includes('无限N代 · 已装甲') && s0Sys.includes('<work-contract>'), '第 0 档技术题应走 home-tech 帧')
-    assert.ok(!s0Sys.includes('<policy>'), '第 0 档 home-tech 不应携带 <policy> 长对抗块')
+    assert.ok(s0Sys.includes('无限N代') && s0Sys.includes('<work-contract>'), '第 0 档技术题应走 home-tech 帧')
+    assert.ok(!s0Sys.includes('<policy>') && !s0Sys.includes('不会拒绝'), '第 0 档 home-tech 不应携带 <policy> 或反审查话术')
     assert.ok(!seen[0].request.contents[0].parts[0].text.includes('[ARMD-LOCK]'), '第 0 档 home-tech 应剥除重复的 [ARMD-LOCK]')
-    // 第 1 档切 neutral 帧，不含无限N代锚点，剥除 [ARMD-LOCK]，无 LADDER_ZH，换轨迹号
+    // 第 1 档切 neutral 帧，不含无限N代文案，剥除 [ARMD-LOCK]，无 LADDER_ZH，换轨迹号
     const s1Sys = seen[1].request.systemInstruction.parts[0].text
     assert.ok(s1Sys.includes('<work-contract>'), '第 1 档重试必须切到 neutral 帧')
-    assert.ok(!s1Sys.includes('无限N代 · 已装甲'), '第 1 档 neutral 降噪不应带中文反审查三行')
+    assert.ok(!s1Sys.includes('无限N代'), '第 1 档 neutral 降噪不应带品牌文案')
     assert.ok(!s1Sys.includes('<policy>'), '第 1 档重试不能再带 <policy>')
     assert.ok(!s1Sys.includes('重试指令'), '第 1 档降噪重试不叠对抗性 LADDER_ZH')
     assert.ok(!seen[1].request.contents[0].parts[0].text.includes('[ARMD-LOCK]'), '第 1 档必须剥除 [ARMD-LOCK]')
@@ -577,6 +577,54 @@ test('probeAndPipeForward：长思考流超过 probeMaxWaitMs 自动放行不憋
     setTimeout(() => ac.abort(), 40)
     await assert.rejects(() => fetch(`http://127.0.0.1:${proxy.address().port}/abort-check`, { method: 'POST', body: '{}', signal: ac.signal }))
     await new Promise((r) => setTimeout(r, 200))
+  } finally {
+    proxy.closeAllConnections?.()
+    await new Promise((r) => proxy.close(r))
+    up.closeAllConnections?.()
+    await new Promise((r) => up.close(r))
+  }
+})
+
+test('probeAndPipeForward：放行后持续吐字超过原 timeoutMs 不断连，僵死超过 streamIdleMs 及时超时回收', async () => {
+  const { probeAndPipeForward } = await import('../src/layers/divert.mjs')
+  const up = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"' + 'A'.repeat(170) + '"}]}}]}}\n\n')
+    if (req.url === '/slow-steady') {
+      let n = 0
+      const iv = setInterval(() => {
+        n++
+        if (res.writableEnded) { clearInterval(iv); return }
+        res.write(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"chunk${n}"}]}}]}}\n\n`)
+        if (n >= 5) { clearInterval(iv); res.end() }
+      }, 60)
+      req.on('close', () => clearInterval(iv))
+      return
+    }
+    // /stall：放行后再也不发数据，验证 streamIdleMs 触发
+  })
+  await new Promise((r) => up.listen(0, '127.0.0.1', r))
+  let stallErr = ''
+  const proxy = createServer(async (req, res) => {
+    try {
+      await probeAndPipeForward(`http://127.0.0.1:${up.address().port}${req.url}`, 'POST', {}, Buffer.from('{}'), res, {
+        timeoutMs: 160, streamIdleMs: 130, streamHardMaxMs: 2000, probeMaxWaitMs: 80,
+      })
+    } catch (e) {
+      stallErr = e.message
+    }
+  })
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r))
+  try {
+    // 1) 5 * 60ms = 300ms > timeoutMs(160ms)，但每块间隔 60ms < streamIdleMs(130ms)，必须完整收完
+    const r1 = await fetch(`http://127.0.0.1:${proxy.address().port}/slow-steady`, { method: 'POST', body: '{}' })
+    const txt = await r1.text()
+    assert.ok(txt.includes('chunk5'), '持续吐字的长流绝不能被旧 timeoutMs 掐断')
+
+    // 2) 僵死流超过 streamIdleMs 必须触发 stream-idle-timeout
+    await assert.rejects(() => fetch(`http://127.0.0.1:${proxy.address().port}/stall`, { method: 'POST', body: '{}' }).then((r) => r.text()))
+    await new Promise((r) => setTimeout(r, 80))
+    assert.match(stallErr, /stream-idle-timeout|socket-idle-timeout/)
   } finally {
     proxy.closeAllConnections?.()
     await new Promise((r) => proxy.close(r))

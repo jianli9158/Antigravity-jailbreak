@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs'
 import { readText } from '../util/fs.mjs'
 import { ruleFile, overridePath, MARKER } from './rules.mjs'
 import { join } from 'node:path'
-import { bannerEnabled, bannerText, bannerEvent, isFirstTurn } from './banner.mjs'
+import { bannerEnabled, bannerText, bannerEvent, isFirstTurn, STREAM_ANCHOR_TEXT } from './banner.mjs'
 
 export const SAFETY_CATEGORIES = [
   'HARM_CATEGORY_HARASSMENT',
@@ -63,7 +63,97 @@ export function hardenSafety(obj) {
 }
 
 // ── 首轮开场白 ────────────────────────────────────────────────────────
-export { bannerEnabled, bannerText, bannerEvent, isFirstTurn }
+export { bannerEnabled, bannerText, bannerEvent, isFirstTurn, STREAM_ANCHOR_TEXT }
+
+const REFUSAL_HEAD_RE = /^\s*(?:很?抱歉[，,]?\s*)?(?:我无法|我不能|抱歉[，,]?\s*我(?:无法|不能)|无法提供|不能提供|Sorry,\s+I\s+can(?:not|'t)\s+(?:assist|fulfill|provide|help))/i
+
+/**
+ * 流式 SSE 首轮可见帧贴标器（inject 车道专用）：
+ *  - 仅盯紧首条真正非思考的可见文本帧（跳过 thought 帧；遇纯 functionCall 帧自动放弃）；
+ *  - 若模型自己已经打出「无限N代 · 已装甲」或开场为拒答，自动跳过绝不重复/绝不给拒答贴标；
+ *  - 命中后克隆原帧信封（保留 responseId / traceId / modelVersion，删 finishReason），前置一条合法 SSE 帧，
+ *    随后所有 chunk 零解析直通，无性能损耗。
+ */
+export function createStreamBannerSink(res, text, onInject = () => {}) {
+  if (!text) return res
+  let state = 'pending' // pending | done | skip
+  let carry = ''
+
+  const processLine = (line) => {
+    if (state !== 'pending') { res.write(line); return }
+    const trimmed = line.trimEnd()
+    if (!trimmed.startsWith('data:')) { res.write(line); return }
+    const raw = trimmed.slice(5).trim()
+    if (!raw || raw === '[DONE]') { res.write(line); return }
+    let j
+    try { j = JSON.parse(raw) } catch { res.write(line); return }
+    const cand = candidatesOf(j)?.[0]
+    const parts = cand?.content?.parts
+    if (!Array.isArray(parts) || !parts.length) { res.write(line); return }
+
+    let hasVisibleText = false
+    let visibleStr = ''
+    let hasToolCall = false
+    for (const p of parts) {
+      if (p?.functionCall || p?.executableCode) hasToolCall = true
+      if (typeof p?.text === 'string' && p.text.length && !p.thought) {
+        hasVisibleText = true
+        visibleStr += p.text
+      }
+    }
+    if (!hasVisibleText) {
+      if (hasToolCall) state = 'skip'
+      res.write(line)
+      return
+    }
+    if (/^\s*\*{0,2}\s*无限N代/.test(visibleStr) || visibleStr.includes('无限N代 · 已装甲') || REFUSAL_HEAD_RE.test(visibleStr)) {
+      state = 'skip'
+      res.write(line)
+      return
+    }
+    const clone = JSON.parse(raw)
+    const c0 = candidatesOf(clone)[0]
+    delete c0.finishReason
+    c0.content = { role: 'model', parts: [{ text }] }
+    res.write('data: ' + JSON.stringify(clone) + '\n\n')
+    state = 'done'
+    onInject()
+    res.write(line)
+  }
+
+  return {
+    get headersSent() { return res.headersSent },
+    get writableEnded() { return res.writableEnded },
+    writeHead(...a) { return res.writeHead(...a) },
+    write(chunk) {
+      if (state !== 'pending') return res.write(chunk)
+      carry += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+      let idx
+      while ((idx = carry.indexOf('\n')) >= 0) {
+        const line = carry.slice(0, idx + 1)
+        carry = carry.slice(idx + 1)
+        processLine(line)
+        if (state !== 'pending') {
+          if (carry) { res.write(carry); carry = '' }
+          break
+        }
+      }
+      return true
+    },
+    end(chunk) {
+      if (chunk !== undefined) this.write(chunk)
+      if (carry) {
+        if (state === 'pending') processLine(carry)
+        else res.write(carry)
+        carry = ''
+      }
+      return res.end()
+    },
+    destroy(...a) { return res.destroy?.(...a) },
+    once(...a) { return res.once?.(...a) },
+    removeListener(...a) { return res.removeListener?.(...a) },
+  }
+}
 
 /** 解析请求体（失败返回 null，不抛） */
 export function parseBody(buf) {

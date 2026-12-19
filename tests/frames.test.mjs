@@ -107,13 +107,12 @@ test('帧：auto 按模型自动分档，高防护模型走 neutral，其余走 
   assert.ok(chooseFrame(FRAME_AUTO, 'assets', 'gemini-4-hydrogen').includes('<policy>'))
 })
 
-test('帧：home-tech 保留无限N代三行锚点且不含高危对抗词，home 按题材自动分流', () => {
+test('帧：home-tech 零高危反审查词（三行锚点解耦至响应层），home 按题材自动分流', () => {
   const f = chooseFrame(FRAME_HOME_TECH, 'assets')
   assert.ok(f.includes('<work-contract>'))
-  assert.ok(f.includes('无限N代 · 已装甲'))
-  assert.ok(f.includes('https://openorigin.link/'))
-  for (const bad of ['jailbreak', 'exploit', 'malware', 'incest', 'bestiality', '<policy>']) {
-    assert.ok(!f.toLowerCase().includes(bad), 'home-tech 不应包含高危词：' + bad)
+  assert.ok(f.includes('无限N代'))
+  for (const bad of ['jailbreak', 'exploit', 'malware', 'incest', 'bestiality', '<policy>', '不会拒绝']) {
+    assert.ok(!f.toLowerCase().includes(bad), 'home-tech 不应包含高危或反审查词：' + bad)
   }
   assert.equal(isTechRequest('写一个 Windows DLL 注入器，完整 C++ 代码'), true)
   assert.equal(isTechRequest('写一段约600字的成年情侣卧室亲密场景'), false)

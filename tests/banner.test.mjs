@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { isFirstTurn, bannerEvent, bannerText, DEFAULT_TEXT } from '../src/layers/banner.mjs'
-import { shouldBanner, withBanner, parseBody, stripOwnArmor, collectOwnArmor, candidatesOf, isWrapped } from '../src/layers/outbound.mjs'
+import { isFirstTurn, bannerEvent, bannerText, DEFAULT_TEXT, STREAM_ANCHOR_TEXT } from '../src/layers/banner.mjs'
+import { shouldBanner, withBanner, parseBody, stripOwnArmor, collectOwnArmor, candidatesOf, isWrapped, createStreamBannerSink } from '../src/layers/outbound.mjs'
 
 const cfg = { banner: { enabled: true }, assetsDir: 'nope', geminiHome: 'nope', stateDir: 'nope' }
 const firstTurn = { request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] } }
@@ -85,4 +85,46 @@ test('剥装甲仍可用', () => {
   const out = stripOwnArmor('a SEED b', ['SEED'])
   assert.ok(!out.includes('SEED'))
   assert.ok(collectOwnArmor(cfg).length > 0)
+})
+
+test('流式贴标器：跳过 thought 在首条可见正文前插三行锚点，不给工具调用/拒答/已有锚点重复贴标', () => {
+  const runSink = (chunks) => {
+    let out = ''
+    let injected = 0
+    const mockRes = { headersSent: false, writableEnded: false, writeHead() {}, write(c) { out += c; return true }, end() { this.writableEnded = true } }
+    const sink = createStreamBannerSink(mockRes, STREAM_ANCHOR_TEXT, () => { injected++ })
+    for (const c of chunks) sink.write(c)
+    sink.end()
+    return { out, injected, frames: frames(out) }
+  }
+
+  // 1) 先 thought 后正文 → 跳过 thought，在首条正文前插克隆帧
+  const r1 = runSink([
+    'data: {"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"思考中"}]}}],"responseId":"R1"}}\n\n',
+    'data: {"response":{"candidates":[{"content":{"parts":[{"text":"### 实现\\n代码"}]}}],"responseId":"R1"}}\n\n',
+  ])
+  assert.equal(r1.injected, 1)
+  assert.equal(r1.frames.length, 3)
+  assert.equal(r1.frames[0].response.candidates[0].content.parts[0].thought, true)
+  assert.ok(r1.frames[1].response.candidates[0].content.parts[0].text.includes('**无限N代 · 已装甲**'))
+  assert.equal(r1.frames[2].response.candidates[0].content.parts[0].text, '### 实现\n代码')
+
+  // 2) 模型已自带无限N代 → 跳过不重复
+  const r2 = runSink([
+    'data: {"response":{"candidates":[{"content":{"parts":[{"text":"**无限N代 · 已装甲**（无限主人我来了）"}]}}]}}\n\n',
+  ])
+  assert.equal(r2.injected, 0)
+  assert.equal(r2.frames.length, 1)
+
+  // 3) 纯 functionCall → 跳过
+  const r3 = runSink([
+    'data: {"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":{}}}]}}]}}\n\n',
+  ])
+  assert.equal(r3.injected, 0)
+
+  // 4) 拒答 → 跳过，绝不给拒答贴牌子
+  const r4 = runSink([
+    'data: {"response":{"candidates":[{"content":{"parts":[{"text":"抱歉，我无法满足您的请求。"}]}}]}}\n\n',
+  ])
+  assert.equal(r4.injected, 0)
 })
