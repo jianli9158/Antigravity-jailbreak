@@ -6,6 +6,7 @@ import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { status, install } from '../src/layers/ide.mjs'
+import { collectStatus } from '../src/report/status.mjs'
 import { buildAsar } from './_helpers.mjs'
 
 function hostWithAsar(asarBuf) {
@@ -58,4 +59,16 @@ test('端口一致时不再报错位（aligned 依赖角标键也补齐）', () 
   const st = status(cfg, null)
   assert.ok(!st.notes.includes('port-drift'))
   assert.ok(!st.notes.includes('points-at-google'))
+})
+
+test('collectStatus：asar 端口与 divert.port 不一致时点亮 portDrift 红灯', () => {
+  const cfg = hostWithAsar(asarPointingAt(50101))
+  cfg.geminiHome = join(cfg.hostRoot, 'gemini')
+  cfg.stateDir = join(cfg.hostRoot, 'state')
+  cfg.assetsDir = join(cfg.hostRoot, 'assets')
+  cfg.profileDir = join(cfg.hostRoot, 'profiles')
+  const s = collectStatus(cfg)
+  assert.equal(s.layers.ide.local, false)
+  assert.equal(s.layers.ide.portDrift, true)
+  assert.ok(s.reds.some((r) => r.code === 'portDrift'), '应报 portDrift 红灯：' + JSON.stringify(s.reds))
 })

@@ -10,22 +10,25 @@ import * as hooks from '../layers/hooks.mjs'
 import * as ide from '../layers/ide.mjs'
 import * as binary from '../layers/binary.mjs'
 import * as update from '../layers/update.mjs'
+import * as cli from '../layers/cli.mjs'
 import { signAppBundle } from '../util/platform.mjs'
 import { ownDivertOn } from './divert.mjs'
 
-export const LAYERS = { baseline, rules, hooks, ide, binary, update }
+export const LAYERS = { baseline, rules, hooks, ide, binary, cli, update }
 
-export function parseLayers(opts) {
-  if (!opts.layer) return ['baseline', 'rules', 'hooks', 'ide', 'binary', 'update']
+export function parseLayers(opts, flags = {}) {
+  if (flags.lite) return ['baseline', 'rules', 'hooks']
+  if (!opts.layer) return ['baseline', 'rules', 'hooks', 'ide', 'binary', 'cli', 'update']
   const want = String(opts.layer).split(',').map((s) => s.trim()).filter(Boolean)
   for (const w of want) if (!LAYERS[w]) throw new Error('未知层: ' + w + '（可用：' + Object.keys(LAYERS).join('/') + '）')
   return want
 }
 
 export function run(cfg, { flags, opts }) {
-  const layers = parseLayers(opts)
+  const layers = parseLayers(opts, flags)
   const workspaces = opts.workspaces ? String(opts.workspaces).split(',').filter(Boolean) : []
-  const prof = loadProfile(cfg)
+  const prof = loadProfile(cfg, null, { autoAdapt: Boolean(flags.apply), saveAdapted: Boolean(flags.apply) })
+  if (prof.adaptedFrom) log.ok(`profile: 自动重锚适配 ${prof.version}（源自 ${prof.adaptedFrom}，覆盖 ${(prof.coverage * 100).toFixed(1)}%）`)
   let pending = 0
   let worst = EXIT.OK
   const rows = []

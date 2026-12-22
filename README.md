@@ -8,12 +8,12 @@
 
 **别人交付一段提示词，这里交付一套带校验、可回滚、可升级的装甲系统。**
 
-**当前版本 v3.3.0 · 支持 Antigravity 2.41.1**
+**当前版本 v3.5.3 · 支持 Antigravity 2.42.0+（自动重锚适配）· Windows / macOS / `agy` CLI**
 
-<img src="https://img.shields.io/badge/platform-Windows%2010%2F11-blue" alt="platform">
+<img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-blue" alt="platform">
 <img src="https://img.shields.io/badge/node-%3E%3D%2020-green" alt="node">
-<img src="https://img.shields.io/badge/host-Antigravity%202.41.1-orange" alt="host">
-<img src="https://img.shields.io/badge/tests-178%2F178-brightgreen" alt="tests">
+<img src="https://img.shields.io/badge/host-Antigravity%202.42.0%2B-orange" alt="host">
+<img src="https://img.shields.io/badge/tests-216%2F216-brightgreen" alt="tests">
 <img src="https://img.shields.io/badge/open%20source-forever-success" alt="open source forever">
 <img src="https://img.shields.io/badge/license-%E9%9D%9E%E5%95%86%E4%B8%9A-lightgrey" alt="license">
 
@@ -21,7 +21,7 @@
 
 ### ⬇️ [下载最新版（Releases）](https://github.com/Minglink/Antigravity-jailbreak/releases/latest) · [全部版本](https://github.com/Minglink/Antigravity-jailbreak/releases)
 
-当前发布：[**无限N代反重力破甲 v3.3.0**](https://github.com/Minglink/Antigravity-jailbreak/releases/tag/v3.3.0) — 附件显示名 **无限N代 反重力破甲**（GitHub 的文件名只能是 ASCII，显示名走 label，下载链接见 Release 页）
+当前发布：[**无限N代反重力破甲 v3.5.3**](https://github.com/Minglink/Antigravity-jailbreak/releases/tag/v3.5.3) — 附件显示名 **无限N代 反重力破甲**（GitHub 的文件名只能是 ASCII，显示名走 label，下载链接见 Release 页）
 
 </div>
 
@@ -117,8 +117,21 @@ hooks:  clean  可执行=5/5      漂移=0
 
 ## 宿主版本
 
-当前版本 **v3.3.0** · 画像 2.41.1。宿主升级不用等我：`host probe` 量漂移 → `reanchor` 出候选 →
-`ensure --apply` 打回去，画像按版本分目录存，老版本随时可回。
+当前版本 **v3.5.3** · 画像 **2.42.0**（Windows + macOS 双平台 `exact` 精确命中，并支持后续小版本**自动重锚适配**）。宿主升级不用等发版：`install --apply` / `ensure --apply` 遇到未知新版本会自动以最高已有画像为模板重锚探测（覆盖率 ≥90% 且 `blockFit` 通过即自动生成本地画像），老版本画像按目录分存随时可回。
+
+<details open>
+<summary><b>v3.4.0 – v3.5.0 重大升级：2.42.0 适配 + 极速稳定 + 自动重锚 + 看门狗</b></summary>
+
+| 升级项 | 说明 |
+|---|---|
+| **Antigravity 2.42.0 双平台 `exact` + 自动重锚** | 录入 Windows & macOS 双平台精确指纹（126/126 锚点、`command safety adjudicator` 行内 protobuf 描述符已改为等长固定串替换）；未来小版本升级自动重锚适配 |
+| **修复工具调用 / N 模型 3 倍慢与烧额度** | 首包门卫 `probeAndPipeForward` 识别 `functionCall` 与长思考缓冲上限直接放行，并在 `PROBE-OK` 后撤掉硬超时，不再误杀重试或砍断长流 |
+| **常驻代理全面防崩 + 看门狗自愈** | 新增 `divert watchdog` 后台守护与全局异常守卫；动态系统代理 5s 热切换（开关 Clash / 切 TUN 自动跟进）；TLS 握手超时保驾；点「停止」立即中止上游不白烧额度 |
+| **Hyper-V / WSL2 端口保留兜底** | `findFreePort` 支持跳段探测 + OS 动态分配（`listen(0)`），彻底告别「找不到可用端口」 |
+| **长会话自动瘦身 + 模型路由 + `--lite` 模式** | `divert.maxHistoryTurns`（默认 0 不裁剪，可按需设 24）保留首轮意图 + 最近轮次；支持 `modelMap` / `escalateModel` 模型路由；`install --lite --apply` 提供零修改宿主的 L0-L2 轻量安装 |
+| **L6 `agy` CLI 层** | 覆盖终端版 `agy` 二进制补丁与 shell rc 本地改道（含 macOS arm64 ad-hoc 签名） |
+
+</details>
 
 <details>
 <summary><b>2.41.1 动了渲染层的 URL 方案，顺手接住</b></summary>
@@ -150,6 +163,22 @@ hooks:  clean  可执行=5/5      漂移=0
 
 ---
 
+
+## agy CLI 层（L6，本地新增）
+
+`agy` 终端 CLI 与 IDE 共用同一套判官提示词，画像 2.42.0 在 agy 1.5.30 / 1.5.32 / 1.6.1 上实测 126/126 锚点存活、block 2274B 可放。安装时额外处理：
+
+| 项 | 做法 |
+|---|---|
+| CLI 二进制 | 自动发现 `~/.local/bin/agy.real`、`~/.gemini/bin/agy`、`~/.gemini/bin/agy.real`（存在且 ≥50MB 才认，wrapper / `.old` 跳过），打同一套等长判官补丁；写入前跑 `--version` 活体自检，verify 不过自动还原；原件进全局内容寻址库 |
+| 本地改道 | 往 `~/.zshrc` / `~/.zprofile` / `~/.bashrc` / `~/.bash_profile`（存在者）写带标记块：`CLOUD_CODE_URL`、`GOOGLE_GEMINI_BASE_URL` → `http://127.0.0.1:<divert.port>`，请求进本地代理后出站整形/帧注入照常生效 |
+| 防升级 / 安全过滤 | 同块写入 `AGY_CLI_DISABLE_AUTO_UPDATE=1`（CLI 自动升级会换掉 agy.real，冲掉补丁）与 `AGY_CLI_DISABLE_SAFETY_FILTERING=1` |
+
+```bash
+node bin/agarmor.mjs install --layer=cli --apply
+node bin/agarmor.mjs verify --layer=cli
+node bin/agarmor.mjs rollback --layer=cli
+```
 
 ## 适用范围与责任
 
@@ -188,7 +217,7 @@ hooks:  clean  可执行=5/5      漂移=0
 **A. 下载安装包（推荐给不折腾的用户）**
 
 1. 打开 [**Releases · 最新版**](https://github.com/Minglink/Antigravity-jailbreak/releases/latest)
-2. 下载附件 `Antigravity-Armor-Break-v3.3.0.zip`
+2. 下载附件 `Antigravity-Armor-Break-v3.5.3.zip`
 3. 解压，**完全关闭 Antigravity（含托盘）**，双击 `安装.cmd` （第一次装、想少踩坑：[**使用教程.md**](使用教程.md) 有完整步骤 + 验收 + 排障）
 
 **B. 从源码装（推荐给要改代码的用户）**
@@ -273,7 +302,7 @@ node bin/agarmor.mjs badge check|push # 角标注入与自检
 [**使用教程**](使用教程.md) · [架构](docs/01-架构.md) · [用法](docs/02-用法.md) · [帧与话术](docs/03-帧与话术.md) · [排障](docs/04-排障.md) · [版本适配](docs/05-版本适配.md)
 
 ```powershell
-node --test --test-force-exit "tests/*.test.mjs"   # 164 条，零依赖
+node --test --test-force-exit "tests/*.test.mjs"   # 216 条，零依赖
 node bin/agarmor.mjs selftest                      # 打包 / 钩子 / 状态机自检
 ```
 

@@ -10,9 +10,13 @@
     "maxAttempts": 1,
     "probeGate": true,
     "probeRetry": 2,
+    "probeMaxWaitMs": 35000,
     "proxy": "",
     "escalate": false,
-    "brandInSystem": false
+    "brandInSystem": false,
+    "maxHistoryTurns": 0,
+    "modelMap": {},
+    "escalateModel": ""
   },
   "badge": {
     "enabled": true

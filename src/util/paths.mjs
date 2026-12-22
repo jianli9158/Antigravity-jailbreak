@@ -40,6 +40,12 @@ export const DEFAULTS = {
     // inject 车道的首包门卫：判到坏结果（过滤提示/无可见正文/开场拒答）就静默降噪换档重发（neutral -> clean）
     probeGate: true,
     probeRetry: 2,
+    probeMaxWaitMs: 35000,
+    // 长会话自动瘦身：默认关闭（0=保留完整上下文，避免长工程失忆/幻觉；需要时可手动设为如 24/40）
+    maxHistoryTurns: 0,
+    // 可选模型定向重映射（如 { "gemini-": "gemini-4-neon" }）与首包失败升档模型
+    modelMap: {},
+    escalateModel: '',
   },
   hud: { port: 50101 },
   badge: { enabled: true },

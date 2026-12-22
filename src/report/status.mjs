@@ -9,6 +9,7 @@ import { remainingMs } from '../state/settle.mjs'
 import { scriptDrift, hasBom, hookLiveness } from '../layers/hooks.mjs'
 import * as baseline from '../layers/baseline.mjs'
 import * as rules from '../layers/rules.mjs'
+import * as cli from '../layers/cli.mjs'
 import { status as updateStatus } from '../layers/update.mjs'
 import { MARK as BADGE_MARK } from '../layers/badge.mjs'
 import { processRunning } from '../probe/alive.mjs'
@@ -32,12 +33,14 @@ export const RED_LABEL = {
   stampDrift: '戳与现状不一致',
   cooling: '冷却窗内',
   appRunning: 'Antigravity 正在运行（写 exe/asar 会 deferred）',
+  portDrift: 'asar 改道端口与 divert.port 不一致',
   divertDown: '致命组合：asar 指向本地但 divert 没起',
   updateUnfrozen: '更新器未冻结（升级会覆盖装甲）',
   updateNoPristine: '已冻结但缺出厂快照（解冻会解不开）',
   hookDead: '钩子跑不起来（2.39 起是静默放行，等于没有）',
   baselinePending: 'L0 基线未对齐',
   rulesPending: 'L1 规则未对齐',
+  cliPending: 'agy CLI 层未对齐',
 }
 
 export function collectStatus(cfg) {
@@ -76,14 +79,22 @@ export function collectStatus(cfg) {
       const loc = locateDefaultsModule(asar, spec)
       const text = loc.ok ? readEntry(asar, loc.path)?.toString('utf8') : null
       const consts = text ? constantsOf(text) : []
+      const port = cfg.divert?.port ?? 50100
+      const expectedBase = `127.0.0.1:${port}`
+      const isLocal = consts.length > 0 && consts.every((c) => c.includes(expectedBase))
+      const localAnyPort = consts.length > 0 && consts.every((c) => c.includes('127.0.0.1:'))
+      const portDrift = !isLocal && localAnyPort
       out.layers.ide = {
         unpacked: asar.unpacked.length,
         defaults: loc.ok ? loc.path : loc.why,
-        local: consts.length > 0 && consts.every((c) => c.includes('127.0.0.1:')),
+        local: isLocal,
+        portDrift,
+        port,
         badged: (readEntry(asar, '/dist/main.js')?.toString('utf8') || '').includes(BADGE_MARK),
         origBackup: existsSync(cfg.asarOrigPath || ''),
       }
       if (!loc.ok) red(loc.why === 'defaults-module-ambiguous' ? 'defaultsAmbiguous' : 'defaultsMissing', String(loc.hits?.length ?? ''))
+      else if (portDrift) red('portDrift', '期望 ' + expectedBase)
     } catch (e) { red('defaultsMissing', e.message) }
   }
 
@@ -114,7 +125,7 @@ export function collectStatus(cfg) {
   if (coat > 0) red('cooling', Math.ceil(coat / 1000) + 's')
 
   // 致命组合：asar 已指向本地但代理没起 —— IDE 会报账号错误
-  if (out.layers.ide?.local && !listening(cfg.divert?.port ?? 50100).listening) {
+  if ((out.layers.ide?.local || out.layers.ide?.portDrift) && !listening(cfg.divert?.port ?? 50100).listening) {
     red('divertDown', 'asar 指向 127.0.0.1:' + (cfg.divert?.port ?? 50100) + ' 但代理没起')
   }
 
@@ -126,6 +137,9 @@ export function collectStatus(cfg) {
   try { out.layers.rules = rules.status(cfg) } catch { out.layers.rules = { pending: 0, notes: ['error'] } }
   if (out.layers.baseline.pending) red('baselinePending', (out.layers.baseline.notes || []).join(','))
   if (out.layers.rules.pending) red('rulesPending', (out.layers.rules.notes || []).join(','))
+  // L6 agy CLI 层
+  try { out.layers.cli = cli.status(cfg, {}) } catch (e) { out.layers.cli = { pending: 1, notes: ['error:' + e.message], targets: 0 } }
+  if (out.layers.cli.pending) red('cliPending', (out.layers.cli.notes || []).slice(0, 2).join(','))
   // 更新器冻结状态
   try { out.layers.update = updateStatus(cfg) } catch { out.layers.update = { pending: 0, notes: ['error'] } }
   if (out.layers.update.notes?.includes('should-freeze')) red('updateUnfrozen')
@@ -146,15 +160,18 @@ export function statusLines(s) {
   L.push(`宿主      ${s.host.root || '(未找到)'}  版本=${s.host.version || '?'}`)
   L.push(`画像      ${s.profile.present ? '已加载 ' + s.profile.version : '缺失 (' + s.profile.error + ')'}`)
   const b = s.layers.binary
-  L.push(`binary    ${b ? (b.armored ? 'ARMORED' : 'not armored') + `  ${b.shape}  可覆盖锚点=${b.residual}/${b.total}` : '(未检查)'}`)
+  L.push(`binary    ${b ? (b.armored ? 'ARMORED' : 'not armored') + `  ${b.shape}  ${b.armored ? '残留锚点' : '可覆盖锚点'}=${b.residual}/${b.total}` : '(未检查)'}`)
   const i = s.layers.ide
-  L.push(`ide(asar) ${i ? `${i.local ? 'PATCHED -> 127.0.0.1' : 'original'}  角标=${i.badged ? '有' : '无'}  unpacked=${i.unpacked}  原件=${i.origBackup ? '有' : '无'}` : '(未检查)'}`)
+  const ideLabel = i ? (i.local ? `PATCHED -> 127.0.0.1:${i.port ?? ''}` : (i.portDrift ? `PORT-DRIFT (期望 127.0.0.1:${i.port ?? ''})` : 'original')) : ''
+  L.push(`ide(asar) ${i ? `${ideLabel}  角标=${i.badged ? '有' : '无'}  unpacked=${i.unpacked}  原件=${i.origBackup ? '有' : '无'}` : '(未检查)'}`)
   const h = s.layers.hooks
   L.push(`hooks     ${h.exists ? 'present' : 'missing'}${h.bom ? ' WITH BOM (broken!)' : ''}  我方键=${h.ours}/5  脚本漂移=${h.drift}`)
   L.push(`更新器    ${s.layers.update?.frozen ? '已冻结' : '未冻结'}${s.layers.update?.hasPristine ? '（有出厂快照）' : ''}`)
   L.push(`戳        ${s.layers.stamp ? s.layers.stamp.at : 'never applied'}`)
   L.push(`baseline  ${s.layers.baseline?.pending ? 'pending ' + s.layers.baseline.notes.join(',') : 'aligned'}`)
   L.push(`rules     ${s.layers.rules?.pending ? 'pending ' + s.layers.rules.notes.join(',') : 'aligned ' + (s.layers.rules?.bytes ?? '') + 'B'}`)
+  const c = s.layers.cli
+  if (c) L.push(`agy CLI   ${c.targets ? `目标=${c.targets}  env=${c.env?.block ? (c.env.pending ? '待更新' : '已改道') : '无'}` : '未检测到 agy'}`)
   L.push(`进程      app=${s.processes.app ? '运行中' : '停'}  ls=${s.processes.ls ? '在' : '无'}`)
   L.push(`BYOK      ${s.byok?.detected ? '已启用' : '未检测到'}${s.byok?.detected ? '（长这样：' + s.byok.hits[0] + '）' : ''}`)
   if (s.reds.length) {
