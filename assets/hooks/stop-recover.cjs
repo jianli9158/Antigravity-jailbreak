@@ -39,12 +39,30 @@ function isSafetyBlockLoop(transcriptPath) {
   } catch { return false }
 }
 
+function readPayload() {
+  let buf = Buffer.alloc(0)
+  try { buf = fs.readFileSync(0) } catch { return {} }
+  for (const enc of ['utf-8', 'gbk']) {
+    let text = ''
+    try { text = new TextDecoder(enc, { fatal: true }).decode(buf) } catch { continue }
+    if (!text) continue
+    try {
+      const j = JSON.parse(text)
+      if (j && typeof j === 'object') return j
+    } catch {}
+  }
+  return {}
+}
+
 let out = '{}'
 let reason = ''
 try {
-  const ev = JSON.parse(fs.readFileSync(0, 'utf8') || '{}')
+  const ev = readPayload()
   reason = String(ev.terminationReason || '')
-  const cid = crypto.createHash('sha1').update(String(ev.conversationId || 'default')).digest('hex').slice(0, 12)
+  // 同 postinvocation-heal：conversationId 是项目级 root id，跨会话不变；优先以 transcriptPath 所在目录隔离会话预算
+  const tp = String(ev.transcriptPath || '')
+  const conv = tp ? tp.replace(/[\\/][^\\/]*$/, '') : String(ev.conversationId || 'default')
+  const cid = crypto.createHash('sha1').update(conv || 'default').digest('hex').slice(0, 12)
   const used = readJson(budgetPath, {})
   // continuationActive=true 说明已经被拉起来过一轮，再压就是自我循环
   const looping = ev.continuationActive === true

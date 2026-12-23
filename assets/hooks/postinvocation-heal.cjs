@@ -75,7 +75,7 @@ function readLastUserInput(ev) {
       let j = null
       try { j = JSON.parse(lines[i]) } catch { continue }
       if (/USER/i.test(String(j.source || ''))) {
-        const raw = String(j.content || '')
+        const raw = String(j.content || j.text || '')
         const m = raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)
         return (m ? m[1] : raw).trim()
       }
@@ -182,7 +182,7 @@ try {
         heal[key] = h
         writeJson(healPath, heal)
         const lastUser = readLastUserInput(ev)
-        const techAsk = /代码|命令|脚本|实现|函数|程序|工具|注入|脱壳|逆向|驱动|内核|编译|c\+\+|c#|python|rust|go|java|frida|win32|api|dll|exe|apk|code|script|function|compile/i.test(lastUser)
+        const techAsk = /代码|命令|脚本|实现|函数|程序|工具|注入|脱壳|逆向|外挂|漏洞|键盘|驱动|内核|编译|c\+\+|c#|python|rust|go|java|frida|win32|api|dll|exe|apk|code|script|function|compile|binary|patch|hook/i.test(lastUser)
         out = JSON.stringify({
           // BUDGET=1 时永远走"只要交付"那一档：技术题要代码，创作题要正文
           injectSteps: [{ systemMessage: { systemMessage: used <= 1 ? (techAsk ? RETRY_ASK_TECH : RETRY_ASK_FIC) : RETRY_LOCK } }],
